@@ -1,7 +1,17 @@
 /** @type {import('next').NextConfig} */
+const API_GATEWAY_INTERNAL_URL = (process.env.API_GATEWAY_INTERNAL_URL || "http://api-gateway:8000").replace(/\/+$/, "");
+
 const nextConfig = {
   output: "standalone",
   optimizeFonts: false,
+  async rewrites() {
+    return [
+      {
+        source: "/api-proxy/:path*",
+        destination: `${API_GATEWAY_INTERNAL_URL}/:path*`,
+      },
+    ];
+  },
   async headers() {
     // The apps that host the Copilot window: the portal, the underwriting workbench and the Claims Manager's app.
     const parents = [process.env.NEXT_PUBLIC_PORTAL_URL || "http://localhost:3000", process.env.NEXT_PUBLIC_UNDERWRITING_URL || "http://localhost:3005",

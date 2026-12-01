@@ -3,6 +3,7 @@
 const UNDERWRITING_URL = (process.env.NEXT_PUBLIC_UNDERWRITING_URL || "http://localhost:3005").replace(/\/+$/, "");
 const PORTAL_URL = (process.env.NEXT_PUBLIC_PORTAL_URL || "http://localhost:3000").replace(/\/+$/, "");
 const UNDERWRITING_ROUTES = ["/underwriting", "/pre-underwriting", "/post-underwriting", "/live-evaluation", "/assessments"];
+const API_GATEWAY_INTERNAL_URL = (process.env.API_GATEWAY_INTERNAL_URL || "http://localhost:8010").replace(/\/+$/, "");
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
@@ -17,6 +18,14 @@ const nextConfig = {
   },
   // Lets client code tell demo from prod (see lib/envMode.ts).
   env: { NEXT_PUBLIC_ENV_VAR: process.env.ENV_VAR || "" },
+  async rewrites() {
+    return [
+      {
+        source: "/api-proxy/:path*",
+        destination: `${API_GATEWAY_INTERNAL_URL}/:path*`,
+      },
+    ];
+  },
   async redirects() {
     // Pointing the workbench at the portal itself would redirect these pages to themselves forever.
     if (new URL(UNDERWRITING_URL).origin === new URL(PORTAL_URL).origin) return [];
