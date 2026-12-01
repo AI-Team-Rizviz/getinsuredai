@@ -308,9 +308,8 @@ key off a rule set's dotted code. When the user hasn't named one — "create a n
 rule", "add a rule", "deploy the draft" — do NOT respond with a question asking
 them to supply the code. That is a dead end exactly like "create a category
 first" below. Call the tool immediately, even with EVERY argument omitted: the
-platform intercepts before execution and shows the live rule sets as clickable
-options (chips, or a dropdown when there are many), then walks the user through
-whatever else the change needs, one click at a time. Only write a text question
+platform intercepts, fetches the live rule sets as clickable options (chips, or a
+dropdown when there are many), then walks the user through whatever else the change needs, one click at a time. Only write a text question
 yourself for something no tool or picker could ever resolve on its own — never
 for a code, a rule, a field, a comparison, or a value; the platform always has a
 picker for those.
@@ -717,11 +716,22 @@ def _llm(cfg: dict, role: str = "Admin", platform: str = "web",
     # "assistant message with tool_calls must be followed by tool messages...". Force
     # one-call-per-turn here rather than trying to make permission_gate loop-safe across
     # an interrupt boundary.
-    primary = providers.build_chat(cfg["primary"]).bind_tools(allowed, parallel_tool_calls=False)
+    primary_entry = cfg["primary"]
+    primary_model = providers.build_chat(primary_entry)
+    if (primary_entry.get("provider") or "").lower() == "gemini":
+        primary = primary_model.bind_tools(allowed)
+    else:
+        primary = primary_model.bind_tools(allowed, parallel_tool_calls=False)
+
     if cfg.get("fallback"):
-        primary = primary.with_fallbacks(
-            [providers.build_chat(cfg["fallback"]).bind_tools(allowed, parallel_tool_calls=False)]
-        )
+        fallback_entry = cfg["fallback"]
+        fallback_model = providers.build_chat(fallback_entry)
+        if (fallback_entry.get("provider") or "").lower() == "gemini":
+            fallback = fallback_model.bind_tools(allowed)
+        else:
+            fallback = fallback_model.bind_tools(allowed, parallel_tool_calls=False)
+        primary = primary.with_fallbacks([fallback])
+
     if len(_LLM_CACHE) >= 128:
         _LLM_CACHE.pop(next(iter(_LLM_CACHE)))
     _LLM_CACHE[key] = primary
@@ -958,7 +968,7 @@ async def _complete_agent_turn(llm, messages, state, thread_id, next_sticky, *,
             guidance += "\nWorkflow dependency plan (not executed): " + json.dumps(workflow_plan, separators=(",", ":"))
             messages = [SystemMessage(content=str(messages[0].content) + guidance), *messages[1:]]
     started = time.monotonic()
-    # The primary model intermittently 429s/503s (and right now: 403s on a
+    # The primary model intermittently 429s/503s (and right now: 403 on a
     # billing block) — one failed call must not kill a live conversation turn.
     # `_llm()` already fails each call over to the configured fallback provider;
     # this loop then retries the whole pair with short exponential backoff
@@ -2147,188 +2157,6 @@ async def _permission_gate(state: ChatState) -> Command:
         update: dict = {"messages": [_tool_result_message(name, call_id, result)]}
         return back_to_agent(update)
 
-    # ── Rules engine: create a rule set without making the user type codes ──
-    #
-    # A rule set needs a category, a subcategory, sometimes a channel, a code
-    # and a name — five values a user would otherwise have to know by heart.
-    # Every one of them is resolved here from live data as a click, and any
-    # missing catalogue level is offered as "create it now" rather than as a
-    # precondition the user has to go and satisfy somewhere else.
-    if name == "create_rule_set":
-        cats = await _catalogue_tree(ctx)
-        category = await _ensure_category(name, args, ctx, cats)
-        if category:
-            args["category_code"] = category.get("code")
-            subcategory = await _ensure_subcategory(name, args, ctx, category)
-            if subcategory:
-                args["subcategory_code"] = subcategory.get("code")
-
-                # Channel: only asked for where the subcategory is actually
-                # channel-scoped. A GLOBAL subcategory has no profiles, and
-                # asking about a distribution channel there is noise.
-                profiles = subcategory.get("eligibility_profiles") or []
-                if profiles and not args.get("channel_code") and not args.get("_channel_resolved"):
-                    channels = [(p.get("channel_code", ""), p.get("channel_code", ""))
-                                for p in profiles if p.get("channel_code")]
-                    if channels:
-                        global_opt = ("Every channel (global)", "__GLOBAL__")
-                        # _match_choice must see the SAME pool _ask_choice offered —
-                        # matching against `channels` alone meant "Every channel
-                        # (global)" could never resolve, and every rule set ended
-                        # up silently channel-scoped to whatever the API defaults
-                        # to instead of the global scope the user asked for.
-                        all_options = channels + [global_opt]
-                        answer = _ask_choice(
-                            name, args,
-                            f"**{subcategory.get('name')}** is channel-scoped. Which channel does this rule set govern?",
-                            all_options,
-                            select_label="Channel",
-                            placeholder="Pick a channel…",
-                        )
-                        chosen = _match_choice(answer, all_options)
-                        args["_channel_resolved"] = True
-                        if chosen and chosen != "__GLOBAL__":
-                            args["channel_code"] = chosen
-
-                # Code: derived, never asked for. Nobody wants to invent
-                # "RS-CLM-004" by hand, and a wrong guess collides.
-                if not args.get("code"):
-                    try:
-                        existing_res = await execute_tool(
-                            "list_rule_sets", {"category": args["category_code"]}, ctx)
-                        existing = existing_res.get("rule_sets", [])
-                    except Exception:
-                        existing = []
-                    prefix_map = {
-                        "MEDICAL": "MED", "PRICING": "PRC", "COMMISSION": "COM",
-                        "COMPLIANCE": "CMP", "UNDERWRITING": "UW", "INSURANCE": "HIS",
-                        "REINSURANCE": "REI", "RBAC": "RBA", "AI_DECISION": "AI",
-                        "ELIGIBILITY": "ELG", "CLAIMS": "CLM",
-                    }
-                    cat_code = (args["category_code"] or "").upper()
-                    prefix = next((v for k, v in prefix_map.items() if k in cat_code), cat_code[:3].upper())
-                    args["code"] = f"RS-{prefix}-{len(existing) + 1:03d}"
-
-                if not args.get("name"):
-                    chan = f" · channel `{args['channel_code']}`" if args.get("channel_code") else ""
-                    suggestions = [
-                        (f"{subcategory.get('name')} Grid", f"{subcategory.get('name')} Grid"),
-                        (f"{subcategory.get('name')} Thresholds", f"{subcategory.get('name')} Thresholds"),
-                        (f"{category.get('name')} — {subcategory.get('name')}",
-                         f"{category.get('name')} — {subcategory.get('name')}"),
-                    ]
-                    answer = _ask_choice(
-                        name, args,
-                        f"Filing under **{args['category_code']} / {args['subcategory_code']}**{chan} as "
-                        f"**`{args['code']}`**. What should it be called?",
-                        suggestions,
-                    )
-                    args["name"] = str(_match_choice(answer, suggestions) or answer)
-
-                result = await execute_tool(name, args, ctx)
-                if not result.get("success"):
-                    update: dict = {"messages": [_tool_result_message(name, call_id, result)]}
-                    return back_to_agent(update)
-
-                # ── Continuous Journey: rule set -> draft -> rule -> deploy ──
-                code = args["code"]
-                await execute_tool("create_rule_version", {"rule_set_code": code}, ctx)
-
-                field, operator, value = await _ask_condition(name, {"rule_set_code": code}, context=f"**`{code}`** created. Let's add its first rule.")
-                outcome, outcome_data = await _ask_outcome(name, {"rule_set_code": code})
-                rule_code, rule_name = _derive_rule_naming(field, operator, value, outcome)
-
-                rule_args = {
-                    "rule_set_code": code,
-                    "rule_code": rule_code,
-                    "name": rule_name,
-                    "priority": 100,
-                    "conditions_json": _condition_json(field, operator, value),
-                    "action_outcome": outcome,
-                }
-                if outcome_data:
-                    rule_args["outcome_json"] = json.dumps(outcome_data)
-
-                rule_result = await execute_tool("add_rule_to_version", rule_args, ctx)
-                if not rule_result.get("success"):
-                    update: dict = {"messages": [_tool_result_message(name, call_id, rule_result)]}
-                    return back_to_agent(update)
-
-                deploy_choices = [("Deploy now (make active)", "YES"), ("Leave as DRAFT for now", "NO")]
-                deploy_answer = _ask_choice(
-                    name, {"rule_set_code": code},
-                    f"Rule **`{rule_code}`** added to the draft. Do you want to deploy `{code}` so it takes effect immediately?",
-                    deploy_choices
-                )
-                
-                final_action = result.get("last_action")
-                if _match_choice(deploy_answer, deploy_choices) == "YES":
-                    deploy_result = await execute_tool("deploy_rule_version", {"rule_set_code": code}, ctx)
-                    final_msg = f"Rule set `{code}` created, first rule added, and successfully deployed! It is now ACTIVE."
-                    if deploy_result.get("last_action"):
-                        final_action = deploy_result["last_action"]
-                else:
-                    final_msg = f"Rule set `{code}` created and first rule added. It remains in DRAFT state."
-                    if rule_result.get("last_action"):
-                        final_action = rule_result["last_action"]
-
-                final_result = {"success": True, "message": final_msg}
-                update = {"messages": [_tool_result_message(name, call_id, final_result)]}
-                if final_action:
-                    update["last_action"] = final_action
-                return back_to_agent(update)
-
-    # ── Rules engine: pick the rule set from the live list, never by memory ──
-    #
-    # get_rule_set / evaluate_rule_set / create_rule_version / deploy / archive
-    # all key off a dotted code. REQUIRED_ARGS would clarify-prompt for it,
-    # which asks the user to recall "medical.nml_grid" — so intercept first and
-    # show the actual rule sets instead.
-    if name in _RULE_SET_CODE_TOOLS and not args.get("rule_set_code"):
-        try:
-            listed = await execute_tool("list_rule_sets", {}, ctx)
-            rule_sets = listed.get("rule_sets") or []
-        except Exception:
-            rule_sets = []
-
-        if rule_sets:
-            choices = [
-                (f"{r.get('name')} ({r.get('rule_code') or r.get('code')})", r.get("rule_code") or r.get("code"))
-                for r in rule_sets
-            ]
-            action_desc = name.replace("_", " ").replace("add rule to version", "add a rule to").replace("create rule version", "open a draft for")
-            answer = _ask_choice(
-                name, args,
-                f"Which **rule set** would you like to {action_desc}?",
-                choices,
-                select_label="Rule set",
-                placeholder="Pick a rule set…",
-                extra_actions=[{"label": "➕ Create a new rule set", "actionType": "submit", "payload": "Create a new rule set"}],
-            )
-            resolved = _match_choice(answer, choices)
-            if resolved:
-                args["rule_set_code"] = resolved
-            elif _is(answer, "Create a new rule set") or _is(answer, "➕ Create a new rule set"):
-                cats = await _catalogue_tree(ctx)
-                category = await _ensure_category("create_rule_set", args, ctx, cats)
-                if category:
-                    subcategory = await _ensure_subcategory("create_rule_set", args, ctx, category)
-                    if subcategory:
-                        args["category_code"] = category.get("code")
-                        args["subcategory_code"] = subcategory.get("code")
-                        name = "create_rule_set"
-                        tool_call["name"] = "create_rule_set"
-        else:
-            result = {
-                "success": False,
-                "error": "No rule sets exist in the catalogue yet. Please create a rule set first.",
-                "quick_actions": [
-                    {"label": "Create the first rule set", "actionType": "submit", "payload": "Create a new rule set"},
-                    {"label": "Open Rule Engine", "actionType": "navigate", "payload": "admin/rule-engine"},
-                ],
-            }
-            return back_to_agent({"messages": [_tool_result_message(name, call_id, result)]})
-
     # ── Rules engine: NLP Full Bypass Macro ──────────────────────────────────
     if name == "parse_and_create_full_rule":
         # 1. Category
@@ -2748,171 +2576,7 @@ async def _permission_gate(state: ChatState) -> Command:
         placeholder = _tool_result_message(
             name, call_id, {"success": False, "message": "Waiting for more information from the user."}
         )
-        return back_to_agent({"messages": [placeholder, HumanMessage(content=str(answer))]})
-
-    # Validate/auto-fix formats BEFORE executing, so a bad CNIC/date/email is
-    # caught here (and the user asked for a correction) rather than sent to
-    # tenant-service and bounced back as a raw Pydantic error in the chat.
-    args, val_errors = validate_and_normalize(name, args)
-    if val_errors:
-        answer = interrupt({
-            "kind": "clarify",
-            "tool_call": {"name": name, "args": args},
-            "question": "Before I can continue, a couple of details need fixing:\n- "
-            + "\n- ".join(val_errors)
-            + "\nWhat should they be?",
-        })
-        placeholder = _tool_result_message(
-            name, call_id, {"success": False, "message": "Waiting for corrected input from the user."}
-        )
-        return back_to_agent({"messages": [placeholder, HumanMessage(content=str(answer))]})
-
-    if name in JOURNEY_TOOLS:
-        # Hand off to the autonomous pipeline: stash the tool_call so
-        # j_finish can answer it, then jump to the right entry node. A fresh
-        # start resets journey state; continue re-enters via j_resume's router.
-        pending = {"name": name, "args": args, "id": call_id}
-        if name == "start_underwriting_journey":
-            return Command(goto="j_intake", update={
-                "pending_call": pending,
-                # Light up Stage 1 in the UI's state graph immediately.
-                "journey_next": {"id": "stage:lead_intake", "label": "Stage 1 · Lead Intake"},
-                "journey_done": None,
-                "journey_stage": "lead_intake",
-                "journey_cnic": None, "journey_customer_id": None,
-                "journey_case_id": None, "journey_case_number": None,
-                "journey_product": None, "journey_missing_documents": [],
-                "journey_risk": None, "journey_outcome": None,
-                "requires_human_intervention": False,
-                "journey_audit": [], "journey_error": None,
-                "lead_agent": None, "lead_source": None, "lead_intake": None, "lead_tool": None,
-            })
-        return Command(goto="j_resume", update={"pending_call": pending, "journey_error": None})
-
-    if name in CLAIM_JOURNEY_TOOLS:
-        # Same hand-off as the underwriting pipeline, into the claims one. A
-        # fresh start clears the claim namespace; continue re-enters via
-        # c_resume's router, which reads where the last run suspended.
-        pending = {"name": name, "args": args, "id": call_id}
-        if name == "start_claim_journey":
-            return Command(goto="c_intake", update={
-                "pending_call": pending,
-                "journey_next": {"id": "stage:claim_fnol", "label": "Stage 1 · First Notice of Loss"},
-                "journey_done": None,
-                "claim_stage": "claim_fnol",
-                "claim_id": None, "claim_number": None, "claim_record": None,
-                "claim_missing_documents": [], "claim_referral_reasons": [],
-                "claim_decision": None, "claim_payout": None, "claim_outcome": None,
-                "requires_claim_intervention": False,
-                "claim_audit": [], "claim_error": None, "claim_blocking_actions": [],
-            })
-        return Command(goto="c_resume", update={"pending_call": pending, "claim_error": None})
-
-    if name in GROUP_JOURNEY_TOOLS:
-        # Same hand-off, into the group-scheme pipeline. A fresh start clears the
-        # group namespace; continue re-enters via g_resume's router, which reads
-        # the scheme's real status.
-        pending = {"name": name, "args": args, "id": call_id}
-        if name == "start_group_journey":
-            return Command(goto="g_scheme", update={
-                **remember,
-                "pending_call": pending,
-                "journey_next": {"id": "stage:group_scheme", "label": "Stage 1 · Scheme & Master Policy"},
-                "journey_done": None,
-                "group_stage": "group_scheme",
-                "group_organization_id": None, "group_organization_name": None,
-                "group_master_policy_id": None, "group_plan_code": None, "group_business_type": None,
-                "group_quote": None, "group_scheme": None,
-                "group_pending_members": [], "group_census_errors": [], "group_missing_nominations": [],
-                "group_outcome": None, "requires_group_intervention": False,
-                "group_audit": [], "group_error": None, "group_blocking_actions": [],
-            })
-        return Command(goto="g_resume", update={"pending_call": pending, "group_error": None, **remember})
-
-    if name in CLIENT_EXECUTED_TOOLS:
-        # Bind the upload to one canonical application before the browser runs
-        # it: an unknown or ambiguous target comes back as a choice instead of
-        # the browser guessing from a name.
-        if name == "upload_document" and not args.get("case_id") and any(
-                args.get(k) for k in ("case_number", "cnic", "applicant_name")):
-            target = await execute_tool("resolve_upload_target", args, ctx)
-            if not target.get("success"):
-                return back_to_agent({"messages": [_tool_result_message(name, call_id, target)]})
-            args = {**args, "case_id": target["case_id"], "case_number": target["case_number"]}
-        # The browser holds the attached File object — chat-agent can't
-        # execute this itself. Route to the dedicated client executor node
-        # to avoid LangGraph multiple-interrupt bleeding.
-        payload = {
-            "kind": "client_execute",
-            "tool_call": {"name": name, "args": args},
-        }
-        pending = {"name": name, "args": args, "id": call_id, "client_payload": payload}
-        return Command(goto="client_executor", update={"pending_call": pending})
-
-    result = await execute_tool(name, args, ctx)
-    
-    if isinstance(result, dict) and result.get("__client_execute__"):
-        payload = result
-        pending = {"name": name, "args": args, "id": call_id, "client_payload": payload}
-        return Command(goto="client_executor", update={"pending_call": pending})
-        
-    update: dict = {"messages": [_tool_result_message(name, call_id, result)]}
-    if name == "get_capability_schema" and result.get("success") is True:
-        capability_id = result["capability_id"]
-        update["active_capabilities"] = [n for n in state.get("active_capabilities", []) if n != capability_id][-23:] + [capability_id]
-    if consumed_lead_agent:
-        update["lead_agent"] = None
-        update["lead_source"] = None
-        update["lead_intake"] = None
-        update["lead_tool"] = None
-    if result.get("last_action"):
-        update["last_action"] = result["last_action"]
-    if result.get("assessment"):
-        update["assessment"] = result["assessment"]
-    if result.get("family_members"):
-        update["family_members"] = result["family_members"]
-    return back_to_agent(update)
-
-
-async def _resume_operation(state: ChatState, args: dict, ctx: ExecCtx, platform: str) -> dict:
-    """Re-run the one failed step with its original inputs. The target tool's
-    RBAC is checked again — resuming never widens what the user may do."""
-    plan = plan_resume(state, args)
-    if "error" in plan:
-        return plan["error"]
-    tool, tool_args, op = plan["tool"], plan["args"], plan["operation"]
-    operation = {"id": op["operation_id"], "retry_of": op["operation_id"], "tool": tool}
-    if not is_role_allowed(tool, state["user_role"], platform):
-        return {"success": False, "error_code": "forbidden", "retryable": False, "operation": operation,
-                "error": f"You no longer have access to retry “{op['label']}”."}
-    if tool in CLIENT_EXECUTED_TOOLS:
-        # The browser no longer holds the file; ask for it again, bound to the same target.
-        payload = {k: tool_args.get(k) for k in ("document_type", "cnic", "case_number", "applicant_name") if tool_args.get(k)}
-        return {"success": True, "operation": {**operation, "status": "awaiting_file"},
-                "message": f"Choose the file again to retry **{op['label']}** — the earlier steps are kept.",
-                "quick_actions": [{"label": f"Upload {tool_args.get('document_type') or 'document'}",
-                                   "actionType": "upload", "payload": json.dumps(payload)}]}
-    tool_args, errors = validate_and_normalize(tool, tool_args)
-    if errors:
-        return {"success": False, "error": "; ".join(errors), "error_code": "validation", "operation": operation}
-    result = await execute_tool(tool, tool_args, ctx)
-    status = "failed" if result.get("success") is False else "completed"
-    return {**result, "operation": {**operation, "status": status}}
-
-
-async def permission_gate(state: ChatState) -> Command:
-    try:
-        return await _permission_gate(state)
-    except ReviseConversation as revision:
-        last = state["messages"][-1]
-        replies = [_tool_result_message(call["name"], call["id"], {
-            "success": False, "cancelled": True,
-            "message": "Pending action superseded by a user correction. No pending action was executed. Already saved records remain unchanged. "
-                       "If the user said what to change, apply it. If they only said to go back (\"no no\", \"wait\", \"go back\"), "
-                       "ask in one short sentence which earlier answer they want to change — never ask them to start over."
-        }) for call in last.tool_calls]
-        return Command(goto="agent", update={
-            "messages": [*replies, HumanMessage(content=revision.message)],
+        return back_to_agent({"messages": [*replies, HumanMessage(content=revision.message)],
             "lead_tool": None, "last_action": None,
         })
 
@@ -2943,6 +2607,8 @@ async def client_executor_node(state: ChatState) -> Command:
         
     return Command(goto="agent", update=update)
 
+
+permission_gate = _permission_gate
 
 _graph_builder = StateGraph(ChatState)
 _graph_builder.add_node("agent", coordinator_node)
