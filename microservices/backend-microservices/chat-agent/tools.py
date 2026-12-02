@@ -114,6 +114,10 @@ class ListLeadsArgs(BaseModel):
     brought_by: Optional[str] = Field(default=None, description="Acquisition source or assigned agent name/code, for 'leads brought by / from / sourced by X'. Not a lead-name search.")
     limit: int = Field(default=20, ge=1, le=100, description="Maximum rows shown; total counts all matching leads.")
     offset: int = Field(default=0, ge=0, description="Rows to skip for pagination.")
+    response_mode: Optional[Literal["list", "count"]] = Field(
+        default=None,
+        description="Set only when this Leads board lookup fully answers the user's request. Use count for a total only and list for rows. Omit for comparisons, additional steps, or other record scopes.",
+    )
 
 
 @tool(args_schema=ListLeadsArgs)
@@ -132,6 +136,10 @@ class ListCustomersArgs(BaseModel):
     search: Optional[str] = Field(default=None, description="Filter by name or CNIC.")
     segment: Optional[Literal["individual", "family", "organization"]] = None
     limit: int = Field(default=10, description="Max rows to return.")
+    response_mode: Optional[Literal["list", "count"]] = Field(
+        default=None,
+        description="Set only when this registered-customer lookup fully answers the user's request. Use count for a total only and list for rows. Omit for comparisons, analysis, or additional steps.",
+    )
 
 
 @tool(args_schema=ListCustomersArgs)

@@ -81,6 +81,7 @@ const en = {
     noProcess: "No active process right now.",
     suggestedActions: "Suggested Actions",
     suggestedNextActions: "Suggested Next Actions",
+    findingSuggestedActions: "Finding suggested actions…",
   },
   messageActions: {
     copy: "Copy",

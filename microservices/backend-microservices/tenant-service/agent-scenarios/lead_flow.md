@@ -2,6 +2,15 @@
 
 This document outlines the standard operating procedure (SOP) for managing leads and prospects in the insurance portal.
 
+## Scenario: Look Up Recently Added Customers
+**Trigger:** The user asks to look up, find, or show new or recently added customers.
+**Context:** This is a search for existing customer records. The `list_customers` tool returns registered customers newest first when called without a name or CNIC filter.
+
+### Suggested Next Actions
+- Before a lookup, suggest **"Show Recently Added Customers"**, **"Search Customers by Name or CNIC"**, or **"Filter Customers by Segment"** (individual, family, or organization).
+- If the recent customer list is already shown, suggest **"Search Customers by Name or CNIC"** or **"Filter Customers by Segment"**. If the user has selected a customer, suggest **"View Customer Profile"**.
+- If a filtered lookup returns no matches, suggest clearing the filters or searching with another name or CNIC.
+
 ## Scenario: New Lead Interaction
 **Trigger:** The user wants to add a new customer, prospect, or lead to the system but hasn't provided all information yet.
 **Context:** The agent is collecting initial information (Name, CNIC, Occupation, Income, DOB, etc.).

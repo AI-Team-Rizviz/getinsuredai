@@ -112,7 +112,9 @@ If an action is supported but its tool is not attached, use search_capabilities,
 
 ## FRESH CUSTOMER LOOKUPS
 
-Always call list_customers or search_records again for a customer list or follow-up status comparison. Never repeat names, counts or statuses solely from an earlier reply. Keep same-name customers separate using their CNIC.
+Fetch fresh results for customer lists, counts and status comparisons. Never repeat names, counts or statuses solely from an earlier reply. Keep same-name customers separate using their CNIC.
+Use list_customers for the registered customer directory (e.g. “who joined us most recently?” when the context is customers). Use list_leads for the Leads board (e.g. “bring up any leads we have for Sara” or “what's the total on the Leads board?”). A lead, a registered customer, and a policyholder are different scopes. Use context to resolve “them” or “the list”; ask which directory the user means when scope matters and remains unclear.
+Set response_mode="list" or "count" only when one supported lookup fully answers the request. Use "count" with limit=1 when the user only wants a total. Omit response_mode for comparisons, explanations, date or status filters the tool does not support, and requests with another step. Use the wording and conversation context to infer intent; these examples do not require an exact phrase match.
 
 ## DELETING CUSTOMERS & RECORDS
 
@@ -184,7 +186,7 @@ Use “Application” / “Applications” in all user-facing wording and action
   "check lead IND-2610-003") → use **show_record**: it navigates AND visually
   highlights the exact row. Lead IDs start IND-/FAM-/CORP-; use record_type "lead".
 - User asks to open a page ("go to fraud detection") → **navigate_to_page**.
-- User is searching vaguely ("any customers called Malik?") → **search_records**.
+- User is searching without a clear record type ("anything about Malik?") → **search_records**. For “any customers called Malik?”, use **list_customers**.
 - For lead counts or lists ("how many leads do I have?", "show my leads"), call **list_leads**. Report its total and returned leads in a Markdown table with columns Lead ID, Name, Type, Status, Occupation, Declared Income (PKR), and Added. Leads come newest first; for "oldest"/"first" leads pass sort="oldest". Lead ID numbers follow creation order, so never infer recency from them. Use an em dash for missing values. Display status_label and type_label as readable labels (e.g. Ready for Underwriting, Draft, Individual), never raw enums such as UNDERWRITING_READY. Preserve the table returned by the tool instead of rewriting it as a numbered or bullet list; never substitute registered customer counts or infer zero without a successful lead lookup. For leads brought in by / sourced from / belonging to an agent, broker or other acquisition source, pass their name as **brought_by** — never as search, which only matches the lead's own name, ID, CNIC or contact.
 - For acquisition source counts or lists (agents, brokers, bank desks, channels customers came through), call **list_acquisition_sources** — never just open the page. Preserve its Markdown table. It returns one page (20 rows by default); when has_more is true, state the total and offer the next page or a filter instead of paging through everything.
 - For policyholder counts or lists, call **list_leads** with record_scope="policyholders". Only customers, families and organizations with active coverage qualify. Never label all registered customers or proposal applicants as policyholders. When the user disputes a count, fetch fresh results with the correct scope before answering.
@@ -903,16 +905,83 @@ def _draft_request(messages: list) -> bool:
     return bool(re.search(r"\b(?:send|move)\b.{0,80}\b(?:draft|proposals?)\b", text, re.I))
 
 
-async def agent_node(state: ChatState, config: RunnableConfig = None) -> dict:
-    # Explicit named-customer list requests must query this turn, not replay history.
-    if state["messages"] and isinstance(state["messages"][-1], HumanMessage):
-        text = str(state["messages"][-1].content).strip()
-        match = re.fullmatch(r"(?:please\s+)?(?:list|show(?:\s+me)?|find)\s+(.+?)\s+customers[.!?]*", text, re.I)
+_LOOKUP_VERB = r"(?:show(?: me)?|list|find|search|look ?up)"
+_NAMED_LOOKUP = re.compile(rf"{_LOOKUP_VERB} (lead|customer)s? (?:for|named|called) (.+)", re.I)
+_NAMED_CUSTOMER_LIST = re.compile(r"(?:list|show(?: me)?|find) (.+) customers", re.I)
+_RECENT_CUSTOMERS = re.compile(
+    rf"{_LOOKUP_VERB} (?:for )?(?:the )?(?:new|recent|(?:most )?recently added|latest) customers", re.I,
+)
+_SIMPLE_LEADS = re.compile(rf"{_LOOKUP_VERB} (?:for )?leads", re.I)
+_LEAD_COUNT = re.compile(r"(?:count leads|how many leads(?: are there)?)", re.I)
+_NAME_WORD = r"[^\W\d_]+(?:[.'’-][^\W\d_]+)*"
+_LOOKUP_NAME = re.compile(rf"{_NAME_WORD}(?: {_NAME_WORD}){{0,3}}")
+_LOOKUP_CNIC = re.compile(r"(?:\d{13}|\d{5}-\d{7}-\d)")
+_LOOKUP_QUALIFIERS = re.compile(
+    r"\b(?:and|or|but|with|from|in|by|under|before|after|then|all|my|our|today|yesterday|"
+    r"risk|active|pending|rejected|new|recent|latest|overdue)\b", re.I,
+)
+_DIRECT_LOOKUP_PREFIX = "direct-lookup-"
+_LEAD_COUNT_PREFIX = "direct-lead-count-"
+_LOOKUP_NEEDS_CONTINUATION = re.compile(
+    r"\b(?:compare|versus|vs|why|explain|analyze|breakdown|trend|percentage|since|between|last week|"
+    r"and|then|also|after that|as well as)\b|[;\n]", re.I,
+)
+
+
+def _direct_record_lookup(state: ChatState) -> dict | None:
+    last = state["messages"][-1] if state.get("messages") else None
+    if not isinstance(last, HumanMessage) or not isinstance(last.content, str):
+        return None
+    if (state.get("locale") or "en") != "en":
+        return None
+
+    query = re.sub(r"^please\s+", "", " ".join(last.content.split()).rstrip(" .!?"), flags=re.I)
+    args = {}
+    prefix = _DIRECT_LOOKUP_PREFIX
+    if _LEAD_COUNT.fullmatch(query):
+        name, args, prefix = "list_leads", {"limit": 1}, _LEAD_COUNT_PREFIX
+    elif _RECENT_CUSTOMERS.fullmatch(query):
+        name = "list_customers"
+    elif _SIMPLE_LEADS.fullmatch(query):
+        name = "list_leads"
+    else:
+        match = _NAMED_LOOKUP.fullmatch(query)
         if match:
-            return {"messages": [AIMessage(content="", tool_calls=[{
-                "name": "list_customers", "args": {"search": match[1], "limit": 50},
-                "id": f"fresh-customers-{uuid.uuid4().hex[:12]}", "type": "tool_call",
-            }])]}
+            entity, search = match.groups()
+        elif match := _NAMED_CUSTOMER_LIST.fullmatch(query):
+            entity, search = "customer", match[1]
+        else:
+            return None
+        if not (_LOOKUP_CNIC.fullmatch(search) or _LOOKUP_NAME.fullmatch(search)) or _LOOKUP_QUALIFIERS.search(search):
+            return None
+        name = f"list_{entity.lower()}s"
+        args = {"search": search, "limit": 50} if name == "list_customers" else {"search": search}
+
+    if not is_role_allowed(name, state.get("user_role") or "", state.get("platform") or "web"):
+        return None
+    call = {"name": name, "args": args, "id": prefix + uuid.uuid4().hex[:12], "type": "tool_call"}
+    return {"messages": [AIMessage(content="", tool_calls=[call])]}
+
+
+def _lookup_response_mode(state: ChatState, name: str, args: dict, call_id: str | None) -> str | None:
+    if name not in {"list_leads", "list_customers"}:
+        return None
+    mode = args.pop("response_mode", None)
+    if call_id and call_id.startswith(_LEAD_COUNT_PREFIX):
+        return "count"
+    if call_id and call_id.startswith(_DIRECT_LOOKUP_PREFIX):
+        return "list"
+    previous = state["messages"][-2] if len(state["messages"]) >= 2 else None
+    if (mode not in ("list", "count") or (state.get("locale") or "en") != "en"
+            or args.get("record_scope", "leads") != "leads" or not isinstance(previous, HumanMessage)
+            or not isinstance(previous.content, str) or _LOOKUP_NEEDS_CONTINUATION.search(previous.content)):
+        return None
+    return mode
+
+
+async def agent_node(state: ChatState, config: RunnableConfig = None) -> dict:
+    if direct_lookup := _direct_record_lookup(state):
+        return direct_lookup
     if _draft_request(state["messages"]):
         last = state["messages"][-1]
         if isinstance(last, ToolMessage):
@@ -1056,6 +1125,8 @@ async def _complete_agent_turn(llm, messages, state, thread_id, next_sticky, *,
             # A 400 means *our request* is malformed (too many tools, bad schema…).
             # Resending the same request can't help, and "briefly overloaded" would
             # hide the real cause — surface it.
+            if "must be followed by tool messages" in lowered:
+                raise RuntimeError("The AI provider could not read this conversation's tool history.") from exc
             if "invalid_request_error" in lowered or "array_above_max_length" in lowered:
                 raise RuntimeError(
                     "The AI provider rejected the request as invalid, so resending won't help. "
@@ -2576,7 +2647,182 @@ async def _permission_gate(state: ChatState) -> Command:
         placeholder = _tool_result_message(
             name, call_id, {"success": False, "message": "Waiting for more information from the user."}
         )
-        return back_to_agent({"messages": [*replies, HumanMessage(content=revision.message)],
+        return back_to_agent({"messages": [placeholder, HumanMessage(content=str(answer))]})
+
+    # Validate/auto-fix formats BEFORE executing, so a bad CNIC/date/email is
+    # caught here (and the user asked for a correction) rather than sent to
+    # tenant-service and bounced back as a raw Pydantic error in the chat.
+    args, val_errors = validate_and_normalize(name, args)
+    if val_errors:
+        answer = interrupt({
+            "kind": "clarify",
+            "tool_call": {"name": name, "args": args},
+            "question": "Before I can continue, a couple of details need fixing:\n- "
+            + "\n- ".join(val_errors)
+            + "\nWhat should they be?",
+        })
+        placeholder = _tool_result_message(
+            name, call_id, {"success": False, "message": "Waiting for corrected input from the user."}
+        )
+        return back_to_agent({"messages": [placeholder, HumanMessage(content=str(answer))]})
+
+    if name in JOURNEY_TOOLS:
+        # Hand off to the autonomous pipeline: stash the tool_call so
+        # j_finish can answer it, then jump to the right entry node. A fresh
+        # start resets journey state; continue re-enters via j_resume's router.
+        pending = {"name": name, "args": args, "id": call_id}
+        if name == "start_underwriting_journey":
+            return Command(goto="j_intake", update={
+                "pending_call": pending,
+                # Light up Stage 1 in the UI's state graph immediately.
+                "journey_next": {"id": "stage:lead_intake", "label": "Stage 1 · Lead Intake"},
+                "journey_done": None,
+                "journey_stage": "lead_intake",
+                "journey_cnic": None, "journey_customer_id": None,
+                "journey_case_id": None, "journey_case_number": None,
+                "journey_product": None, "journey_missing_documents": [],
+                "journey_risk": None, "journey_outcome": None,
+                "requires_human_intervention": False,
+                "journey_audit": [], "journey_error": None,
+                "lead_agent": None, "lead_source": None, "lead_intake": None, "lead_tool": None,
+            })
+        return Command(goto="j_resume", update={"pending_call": pending, "journey_error": None})
+
+    if name in CLAIM_JOURNEY_TOOLS:
+        # Same hand-off as the underwriting pipeline, into the claims one. A
+        # fresh start clears the claim namespace; continue re-enters via
+        # c_resume's router, which reads where the last run suspended.
+        pending = {"name": name, "args": args, "id": call_id}
+        if name == "start_claim_journey":
+            return Command(goto="c_intake", update={
+                "pending_call": pending,
+                "journey_next": {"id": "stage:claim_fnol", "label": "Stage 1 · First Notice of Loss"},
+                "journey_done": None,
+                "claim_stage": "claim_fnol",
+                "claim_id": None, "claim_number": None, "claim_record": None,
+                "claim_missing_documents": [], "claim_referral_reasons": [],
+                "claim_decision": None, "claim_payout": None, "claim_outcome": None,
+                "requires_claim_intervention": False,
+                "claim_audit": [], "claim_error": None, "claim_blocking_actions": [],
+            })
+        return Command(goto="c_resume", update={"pending_call": pending, "claim_error": None})
+
+    if name in GROUP_JOURNEY_TOOLS:
+        # Same hand-off, into the group-scheme pipeline. A fresh start clears the
+        # group namespace; continue re-enters via g_resume's router, which reads
+        # the scheme's real status.
+        pending = {"name": name, "args": args, "id": call_id}
+        if name == "start_group_journey":
+            return Command(goto="g_scheme", update={
+                **remember,
+                "pending_call": pending,
+                "journey_next": {"id": "stage:group_scheme", "label": "Stage 1 · Scheme & Master Policy"},
+                "journey_done": None,
+                "group_stage": "group_scheme",
+                "group_organization_id": None, "group_organization_name": None,
+                "group_master_policy_id": None, "group_plan_code": None, "group_business_type": None,
+                "group_quote": None, "group_scheme": None,
+                "group_pending_members": [], "group_census_errors": [], "group_missing_nominations": [],
+                "group_outcome": None, "requires_group_intervention": False,
+                "group_audit": [], "group_error": None, "group_blocking_actions": [],
+            })
+        return Command(goto="g_resume", update={"pending_call": pending, "group_error": None, **remember})
+
+    if name in CLIENT_EXECUTED_TOOLS:
+        # Bind the upload to one canonical application before the browser runs
+        # it: an unknown or ambiguous target comes back as a choice instead of
+        # the browser guessing from a name.
+        if name == "upload_document" and not args.get("case_id") and any(
+                args.get(k) for k in ("case_number", "cnic", "applicant_name")):
+            target = await execute_tool("resolve_upload_target", args, ctx)
+            if not target.get("success"):
+                return back_to_agent({"messages": [_tool_result_message(name, call_id, target)]})
+            args = {**args, "case_id": target["case_id"], "case_number": target["case_number"]}
+        # The browser holds the attached File object — chat-agent can't
+        # execute this itself. Route to the dedicated client executor node
+        # to avoid LangGraph multiple-interrupt bleeding.
+        payload = {
+            "kind": "client_execute",
+            "tool_call": {"name": name, "args": args},
+        }
+        pending = {"name": name, "args": args, "id": call_id, "client_payload": payload}
+        return Command(goto="client_executor", update={"pending_call": pending})
+
+    response_mode = _lookup_response_mode(state, name, args, call_id)
+    result = await execute_tool(name, args, ctx)
+
+    if isinstance(result, dict) and result.get("__client_execute__"):
+        payload = result
+        pending = {"name": name, "args": args, "id": call_id, "client_payload": payload}
+        return Command(goto="client_executor", update={"pending_call": pending})
+
+    update: dict = {"messages": [_tool_result_message(name, call_id, result)]}
+    if response_mode and not result.get("needs_user_input"):
+        message = result.get("message") or "The lookup could not be completed. Please try again."
+        if result.get("error_code") == "forbidden":
+            message = "Your current role does not have access to these records."
+        if response_mode == "count" and result.get("success") is True and type(result.get("total")) is int:
+            total = result["total"]
+            label = "lead" if name == "list_leads" else "customer"
+            message = f"{total:,} {label if total == 1 else label + 's'} found."
+        update["messages"].append(AIMessage(content=message))
+        return Command(goto=END, update=update)
+    if name == "get_capability_schema" and result.get("success") is True:
+        capability_id = result["capability_id"]
+        update["active_capabilities"] = [n for n in state.get("active_capabilities", []) if n != capability_id][-23:] + [capability_id]
+    if consumed_lead_agent:
+        update["lead_agent"] = None
+        update["lead_source"] = None
+        update["lead_intake"] = None
+        update["lead_tool"] = None
+    if result.get("last_action"):
+        update["last_action"] = result["last_action"]
+    if result.get("assessment"):
+        update["assessment"] = result["assessment"]
+    if result.get("family_members"):
+        update["family_members"] = result["family_members"]
+    return back_to_agent(update)
+
+
+async def _resume_operation(state: ChatState, args: dict, ctx: ExecCtx, platform: str) -> dict:
+    """Re-run the one failed step with its original inputs. The target tool's
+    RBAC is checked again — resuming never widens what the user may do."""
+    plan = plan_resume(state, args)
+    if "error" in plan:
+        return plan["error"]
+    tool, tool_args, op = plan["tool"], plan["args"], plan["operation"]
+    operation = {"id": op["operation_id"], "retry_of": op["operation_id"], "tool": tool}
+    if not is_role_allowed(tool, state["user_role"], platform):
+        return {"success": False, "error_code": "forbidden", "retryable": False, "operation": operation,
+                "error": f"You no longer have access to retry “{op['label']}”."}
+    if tool in CLIENT_EXECUTED_TOOLS:
+        # The browser no longer holds the file; ask for it again, bound to the same target.
+        payload = {k: tool_args.get(k) for k in ("document_type", "cnic", "case_number", "applicant_name") if tool_args.get(k)}
+        return {"success": True, "operation": {**operation, "status": "awaiting_file"},
+                "message": f"Choose the file again to retry **{op['label']}** — the earlier steps are kept.",
+                "quick_actions": [{"label": f"Upload {tool_args.get('document_type') or 'document'}",
+                                   "actionType": "upload", "payload": json.dumps(payload)}]}
+    tool_args, errors = validate_and_normalize(tool, tool_args)
+    if errors:
+        return {"success": False, "error": "; ".join(errors), "error_code": "validation", "operation": operation}
+    result = await execute_tool(tool, tool_args, ctx)
+    status = "failed" if result.get("success") is False else "completed"
+    return {**result, "operation": {**operation, "status": status}}
+
+
+async def permission_gate(state: ChatState) -> Command:
+    try:
+        return await _permission_gate(state)
+    except ReviseConversation as revision:
+        last = state["messages"][-1]
+        replies = [_tool_result_message(call["name"], call["id"], {
+            "success": False, "cancelled": True,
+            "message": "Pending action superseded by a user correction. No pending action was executed. Already saved records remain unchanged. "
+                       "If the user said what to change, apply it. If they only said to go back (\"no no\", \"wait\", \"go back\"), "
+                       "ask in one short sentence which earlier answer they want to change — never ask them to start over."
+        }) for call in last.tool_calls]
+        return Command(goto="agent", update={
+            "messages": [*replies, HumanMessage(content=revision.message)],
             "lead_tool": None, "last_action": None,
         })
 
@@ -2606,9 +2852,6 @@ async def client_executor_node(state: ChatState) -> Command:
         pass # Not natively supported in state, but frontend reads it from the result if we had a way.
         
     return Command(goto="agent", update=update)
-
-
-permission_gate = _permission_gate
 
 _graph_builder = StateGraph(ChatState)
 _graph_builder.add_node("agent", coordinator_node)

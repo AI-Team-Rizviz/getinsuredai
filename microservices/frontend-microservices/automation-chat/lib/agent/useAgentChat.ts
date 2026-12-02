@@ -138,8 +138,12 @@ export function useAgentChat({ storageKey, welcomeMessage, onNavigate, onProposa
   const handleEvent = useCallback(
     (evt: AgentStreamEvent) => {
       switch (evt.type) {
-        case "token":
+        case "token": {
           if (evt.content) {
+            const assessment = pendingAssessmentRef.current;
+            const quickActions = pendingQuickActionsRef.current;
+            const familyMembers = pendingFamilyMembersRef.current;
+            const turnUserId = turnUserIdRef.current;
             setMessages((prev) => {
               const messageId = evt.message_id ? `agent:${evt.message_id}` : undefined;
               const existing = messageId ? prev.findIndex((m) => m.id === messageId) : -1;
@@ -159,7 +163,7 @@ export function useAgentChat({ storageKey, welcomeMessage, onNavigate, onProposa
               // buttons (Yes/Cancel, Individual/Corporate/Family, …) must stay on
               // that message exactly as answered, not vanish because a later,
               // unrelated quick_actions event arrived for the next step.
-              if (pendingAssessmentRef.current) {
+              if (assessment) {
                 for (let i = copy.length - 1; i >= 0; i--) {
                   if (copy[i].role === "user") break;
                   if (copy[i].role === "assistant" && copy[i].assessment) {
@@ -168,7 +172,7 @@ export function useAgentChat({ storageKey, welcomeMessage, onNavigate, onProposa
                   }
                 }
               }
-              if (pendingFamilyMembersRef.current) {
+              if (familyMembers) {
                 for (let i = copy.length - 1; i >= 0; i--) {
                   if (copy[i].role === "user") break;
                   if (copy[i].role === "assistant" && copy[i].familyMembers) {
@@ -181,10 +185,10 @@ export function useAgentChat({ storageKey, welcomeMessage, onNavigate, onProposa
                 id: messageId || newId(),
                 role: "assistant",
                 text: evt.content,
-                turnUserId: turnUserIdRef.current || undefined,
-                assessment: pendingAssessmentRef.current || undefined,
-                quickActions: pendingQuickActionsRef.current || undefined,
-                familyMembers: pendingFamilyMembersRef.current || undefined,
+                turnUserId: turnUserId || undefined,
+                assessment: assessment || undefined,
+                quickActions: quickActions || undefined,
+                familyMembers: familyMembers || undefined,
               });
               return copy;
             });
@@ -193,6 +197,7 @@ export function useAgentChat({ storageKey, welcomeMessage, onNavigate, onProposa
             pendingFamilyMembersRef.current = null;
           }
           break;
+        }
 
         case "message_discard":
           setMessages((prev) => prev.filter((m) => m.id !== `agent:${evt.message_id}`));
@@ -345,7 +350,6 @@ export function useAgentChat({ storageKey, welcomeMessage, onNavigate, onProposa
           break;
 
         case "done": {
-          setIsLoading(false);
           const pending = pendingProposalJourneyRef.current;
           if (pending) {
             pendingProposalJourneyRef.current = null;
@@ -361,7 +365,6 @@ export function useAgentChat({ storageKey, welcomeMessage, onNavigate, onProposa
 
         case "error":
           setMessages((prev) => [...prev, { id: newId(), role: "assistant", text: `⚠️ ${evt.message}` }]);
-          setIsLoading(false);
           break;
       }
     },
@@ -369,44 +372,76 @@ export function useAgentChat({ storageKey, welcomeMessage, onNavigate, onProposa
   );
 
   const consumeStream = useCallback(
-    async (res: Response): Promise<PlatformReply> => {
+    async (res: Response, resumeProbe?: AbortSignal): Promise<PlatformReply> => {
       const reply: PlatformReply = {message: ""};
       if (!res.ok || !res.body) {
-        setMessages((prev) => [...prev, { id: newId(), role: "assistant", text: "⚠️ Error connecting to the server. Please try again." }]);
-        setIsLoading(false);
-        return {message: "The platform connection failed. Please retry.", error: "connection_failed"};
+        const body = await res.json().catch(() => null);
+        const message = typeof body?.detail === "string"
+          ? body.detail
+          : "Error connecting to the server. Please try again.";
+        if (!resumeProbe) {
+          setMessages((prev) => [...prev, { id: newId(), role: "assistant", text: `⚠️ ${message}` }]);
+          setIsLoading(false);
+        }
+        return {message, error: "connection_failed"};
       }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
+      const visibleReplies = new Map<string | undefined, string>();
+      let hasActions = false;
       let buffer = "";
+
+      const consumeEvent = (frame: string) => {
+        const data = frame.split(/\r?\n/)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart()).join("\n");
+        if (!data) return;
+        let event: AgentStreamEvent;
+        try {
+          event = JSON.parse(data);
+        } catch {
+          return;
+        }
+        // The mount-time check can finish after the user starts a new turn.
+        if (resumeProbe && (resumeProbe.aborted || turnUserIdRef.current || event.type !== "interrupt")) return;
+        handleEvent(event);
+        if (event.type === "token" && event.content) {
+          const prefix = event.delta ? visibleReplies.get(event.message_id) ?? "" : "";
+          visibleReplies.set(event.message_id, prefix + event.content);
+        } else if (event.type === "message_discard") {
+          visibleReplies.delete(event.message_id);
+        } else if (event.type === "quick_actions") {
+          hasActions = event.actions.length > 0;
+        } else if (event.type === "interrupt") {
+          reply.pending = event.kind;
+          reply.options = event.options;
+          reply.message = event.question || (event.kind === "client_execute" ? "Please finish the form or upload shown in the chat." : "Please answer the question shown in the chat.");
+        } else if (event.type === "error") {
+          reply.message = event.message;
+          reply.error = event.message;
+        }
+      };
       try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
-          const parts = buffer.split("\n\n");
+          const parts = buffer.split(/\r?\n\r?\n/);
           buffer = parts.pop() ?? "";
-          for (const part of parts) {
-            const line = part.trim();
-            if (!line.startsWith("data: ")) continue;
-            try {
-              const event = JSON.parse(line.slice(6)) as AgentStreamEvent;
-              handleEvent(event);
-              if (event.type === "token" && event.content) reply.message = event.delta ? reply.message + event.content : event.content;
-              if (event.type === "interrupt") {
-                reply.pending = event.kind;
-                reply.options = event.options;
-                reply.message = event.question || (event.kind === "client_execute" ? "Please finish the form or upload shown in the chat." : "Please answer the question shown in the chat.");
-              }
-              if (event.type === "error") { reply.message = event.message; reply.error = event.message; }
-            } catch {
-              // ignore malformed chunk
-            }
+          parts.forEach(consumeEvent);
+        }
+        consumeEvent(buffer + decoder.decode());
+        if (!reply.error && !reply.pending) {
+          reply.message = Array.from(visibleReplies.values()).filter((value) => value.trim()).join("\n\n");
+          if (!resumeProbe && !reply.message) {
+            reply.message = hasActions ? "Choose an action below to continue." : "I didn’t receive a reply. Please try again.";
+            if (!hasActions) reply.error = "empty_reply";
+            handleEvent({ type: "token", content: reply.message });
           }
         }
       } finally {
         reader.releaseLock();
-        setIsLoading(false);
+        if (!resumeProbe) setIsLoading(false);
       }
       return reply.message ? reply : {...reply, message: "The result is shown in your chat."};
     },
@@ -424,13 +459,16 @@ export function useAgentChat({ storageKey, welcomeMessage, onNavigate, onProposa
     }
     threadIdRef.current = tid;
 
+    const probe = new AbortController();
     fetch("/api/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
       body: JSON.stringify({ thread_id: tid, role: currentRole(), locale: currentLocale() }),
+      signal: probe.signal,
     })
-      .then(consumeStream)
+      .then((res) => consumeStream(res, probe.signal))
       .catch(() => {});
+    return () => probe.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

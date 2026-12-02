@@ -108,42 +108,46 @@ def compact_tool_result(result: dict[str, Any]) -> dict[str, Any]:
     return trimmed
 
 
-def _is_orphaned_tool_message(msg: BaseMessage, kept_call_ids: set[str]) -> bool:
-    return isinstance(msg, ToolMessage) and msg.tool_call_id not in kept_call_ids
-
-
 def trim_history(messages: list[BaseMessage], limit: int = MAX_HISTORY_MESSAGES) -> list[BaseMessage]:
-    """Keep the most recent `limit` messages, without breaking tool pairing.
+    """Keep recent history and send only tool calls with adjacent results.
 
-    Gemini rejects a request where a ToolMessage has no preceding AIMessage
-    carrying the matching tool_call — so a naive tail slice can produce a
-    request that 400s. This walks back from the cut point and drops any
-    ToolMessage whose call was left behind.
+    Older checkpoints can contain unanswered calls. Repair the model input
+    without changing the checkpoint or rerunning those tools.
     """
-    if len(messages) <= limit:
-        return list(messages)
+    if limit <= 0:
+        return []
+    window = messages[-limit:]
+    history: list[BaseMessage] = []
+    index = 0
+    while index < len(window):
+        msg = window[index]
+        index += 1
+        if isinstance(msg, ToolMessage):
+            continue  # The matching call was outside the window or was absent.
+        if not isinstance(msg, AIMessage) or not msg.tool_calls:
+            history.append(msg)
+            continue
 
-    window = list(messages[-limit:])
+        pending = {call["id"] for call in msg.tool_calls if call.get("id")}
+        results = []
+        while index < len(window) and isinstance(window[index], ToolMessage):
+            result = window[index]
+            index += 1
+            if result.tool_call_id in pending:
+                pending.remove(result.tool_call_id)
+                results.append(result)
 
-    # Every tool_call id introduced inside the window.
-    kept_call_ids: set[str] = set()
-    for m in window:
-        if isinstance(m, AIMessage):
-            for tc in (m.tool_calls or []):
-                if tc.get("id"):
-                    kept_call_ids.add(tc["id"])
+        answered = {result.tool_call_id for result in results}
+        calls = [call for call in msg.tool_calls if call.get("id") in answered]
+        if len(calls) != len(msg.tool_calls):
+            content = msg.content
+            if isinstance(content, list):
+                content = [part for part in content if not isinstance(part, dict) or
+                           part.get("type") not in {"tool_use", "tool_call", "function_call"}]
+            extra = {key: value for key, value in msg.additional_kwargs.items()
+                     if key not in {"tool_calls", "function_call"}}
+            msg = msg.model_copy(update={"content": content, "tool_calls": calls, "additional_kwargs": extra})
+        if msg.content or calls:
+            history.extend([msg, *results])
 
-    window = [m for m in window if not _is_orphaned_tool_message(m, kept_call_ids)]
-
-    # A window that opens on an AIMessage whose tool_calls were answered in
-    # the dropped region leaves dangling calls — trim from the front until the
-    # first message is a safe entry point.
-    while window and isinstance(window[0], AIMessage) and window[0].tool_calls:
-        answered = {
-            m.tool_call_id for m in window if isinstance(m, ToolMessage)
-        }
-        if all(tc.get("id") in answered for tc in window[0].tool_calls):
-            break
-        window.pop(0)
-
-    return window
+    return history

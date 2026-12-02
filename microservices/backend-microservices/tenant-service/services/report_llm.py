@@ -37,16 +37,18 @@ def _parts(provider: str, files: list[tuple[bytes, str]]) -> list[dict]:
     return parts
 
 
-def _request(provider: str, model: str, api_key: str, files: list[tuple[bytes, str]], prompt: str) -> dict:
+def build_json_request(provider: str, model: str, api_key: str, files: list[tuple[bytes, str]], prompt: str,
+                       *, temperature: float | None = 0) -> dict:
     parts = _parts(provider, files)
+    sampling = {"temperature": temperature} if temperature is not None else {}
     if provider == "gemini":
         return {"url": f"https://generativelanguage.googleapis.com/v1beta/models/{model.removeprefix('models/')}:generateContent",
                 "params": {"key": api_key},
                 "json": {"contents": [{"parts": [*parts, {"text": prompt}]}],
-                         "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}}
+                         "generationConfig": {**sampling, "responseMimeType": "application/json"}}}
     if provider == "openai":
         return {"url": "https://api.openai.com/v1/chat/completions", "headers": {"Authorization": f"Bearer {api_key}"},
-                "json": {"model": model, "temperature": 0, "response_format": {"type": "json_object"},
+                "json": {"model": model, **sampling, "response_format": {"type": "json_object"},
                          "messages": [{"role": "user", "content": [*parts, {"type": "text", "text": prompt}]}]}}
     if provider == "anthropic":
         return {"url": "https://api.anthropic.com/v1/messages",
@@ -75,7 +77,7 @@ async def ask_json(session: AsyncSession | None, files: list[tuple[bytes, str]],
     for entry in providers if providers is not None else await ocr_providers(session):
         provider = entry["provider"]
         try:
-            req = _request(provider, entry["model"], entry["api_key"], files, prompt)
+            req = build_json_request(provider, entry["model"], entry["api_key"], files, prompt)
             async with httpx.AsyncClient(timeout=LLM_TIMEOUT_SECONDS) as client:
                 response = await client.post(req["url"], params=req.get("params"), headers=req.get("headers"), json=req["json"])
             response.raise_for_status()

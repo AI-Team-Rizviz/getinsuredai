@@ -40,6 +40,12 @@ def test_list_request_forces_fresh_tool_instead_of_model_history():
     assert result['messages'][0].tool_calls[0]['name']=='list_customers'
     assert result['messages'][0].tool_calls[0]['args']['search']=='usman'
 
+
+def test_customer_lookup_accepts_cnic_with_or_without_dashes():
+    for search in ("1111111111111", "11111-1111111-1"):
+        result = asyncio.run(_HANDLERS["list_customers"]({"search": search}, _ctx(Client())))
+        assert [customer["id"] for customer in result["customers"]] == ["u1"]
+
 def test_proposal_uses_saved_plan_without_recommending_again():
     from langchain_core.messages import AIMessage
     context={'success':True,'customer':{'id':'u1','cnic':'11111-1111111-1','details':{'pending_plan':{'product_name':'Apna Savings','insurance_type':'SAVINGS','coverage_amount':900000,'term_years':12}}},'policies':[]}

@@ -12,7 +12,7 @@ import os
 
 import httpx
 from fastapi import APIRouter, Depends, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import OAuth2PasswordBearer
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
@@ -23,7 +23,7 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
 _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"}
 
 
-async def _proxy_sse(path: str, request: Request) -> StreamingResponse:
+async def _proxy_sse(path: str, request: Request) -> Response:
     body = await request.body()
     headers = {
         "Content-Type": "application/json",
@@ -31,18 +31,36 @@ async def _proxy_sse(path: str, request: Request) -> StreamingResponse:
         "X-Tenant-Id": request.headers.get("x-tenant-id", ""),
     }
 
+    # A full risk assessment can require several sequential LLM calls.
+    client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
+    try:
+        upstream = await client.send(
+            client.build_request("POST", f"{CHAT_AGENT_URL}{path}", content=body, headers=headers),
+            stream=True,
+        )
+        if not upstream.is_success:
+            response = Response(
+                content=await upstream.aread(),
+                status_code=upstream.status_code,
+                media_type=upstream.headers.get("content-type"),
+            )
+            await client.aclose()
+            return response
+    except httpx.RequestError:
+        await client.aclose()
+        return JSONResponse({"detail": "The chat service is unavailable. Please try again."}, status_code=502)
+    except BaseException:
+        await client.aclose()
+        raise
+
     async def generate():
         try:
-            # Generous: one SSE turn can legitimately include a full risk
-            # assessment (3 sequential LLM calls in the risk engine).
-            async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
-                async with client.stream("POST", f"{CHAT_AGENT_URL}{path}", content=body, headers=headers) as resp:
-                    async for chunk in resp.aiter_bytes():
-                        yield chunk
-        except httpx.ConnectError:
-            yield b'data: {"type": "error", "message": "Chat agent is unreachable"}\n\n'
-        except httpx.TimeoutException:
-            yield b'data: {"type": "error", "message": "Chat agent timed out"}\n\n'
+            async for chunk in upstream.aiter_bytes():
+                yield chunk
+        except httpx.RequestError:
+            yield b'data: {"type": "error", "message": "The chat connection was interrupted. Please try again."}\n\n'
+        finally:
+            await client.aclose()
 
     return StreamingResponse(generate(), media_type="text/event-stream", headers=_SSE_HEADERS)
 

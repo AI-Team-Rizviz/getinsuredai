@@ -2334,6 +2334,7 @@ export function CopilotInterface({ compact = false }: { compact?: boolean } = {}
     }
     return [];
   });
+  const [suggestionsLoading, setSuggestionsLoading] = useState(false);
 
   // Live clock for the phone status bar
   const [clock, setClock] = useState("");
@@ -2619,7 +2620,7 @@ export function CopilotInterface({ compact = false }: { compact?: boolean } = {}
         block: "nearest",
       });
     }
-  }, [messages, steps]);
+  }, [messages, steps, suggestedActions, suggestionsLoading]);
 
   useEffect(() => {
     localStorage.setItem(
@@ -4018,40 +4019,34 @@ export function CopilotInterface({ compact = false }: { compact?: boolean } = {}
     }
   };
 
-  // Fire RAG "next best action" suggestions once a turn finishes — fire-and-
-  // forget, completely off the critical path.
-  //
-  // Only when the turn produced no backend suggestions of its own. Tools
-  // already return `quick_actions` computed from real state, and those are
-  // both better and free; running the RAG pipeline anyway spent an embedding
-  // call plus a Gemini generation on every single turn to produce chips that
-  // were then overwritten by the tool's own.
+  // Ask for fallback suggestions after a turn finishes without tool actions.
   const wasLoadingRef = useRef(false);
+  const suggestionMessagesRef = useRef(messages);
+  suggestionMessagesRef.current = messages;
+  const latestUserMessageId = messages.findLast((message) => message.role === "user")?.id;
+  const hasToolActions = !!(turnActions.length || messages[messages.length - 1]?.quickActions?.length);
   useEffect(() => {
-    if (wasLoadingRef.current && !isLoading && turnActions.length === 0) {
-      const tenantId = localStorage.getItem("tenant_id");
-      if (tenantId) {
-        const ctx = messages
-          .slice(-4)
-          .map((m) => `${m.role}: ${m.text}`)
-          .join("\n");
-        api
-          .post("/agent/suggest-actions", { context: ctx, tenant_id: tenantId })
-          .then((r) =>
-            setSuggestedActions(
-              r.data?.suggested_actions?.length > 0
-                ? r.data.suggested_actions
-                : [],
-            ),
-          )
-          .catch(() => {});
-      }
-    }
+    const finishedTurn = wasLoadingRef.current && !isLoading;
     wasLoadingRef.current = isLoading;
-    // turnActions intentionally read, not depended on: adding it would re-run
-    // this when the chips arrive and fire the very call we are trying to skip.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isLoading, messages]);
+    setSuggestionsLoading(false);
+    if (isLoading) setSuggestedActions([]);
+    if (!finishedTurn || !latestUserMessageId || pendingInterrupt || hasToolActions) return;
+
+    const tenantId = localStorage.getItem("tenant_id");
+    if (!tenantId) return;
+    const request = new AbortController();
+    const context = suggestionMessagesRef.current.slice(-4).map((m) => `${m.role}: ${m.text}`).join("\n");
+    setSuggestionsLoading(true);
+    api.post("/agent/suggest-actions", { context, tenant_id: tenantId }, { signal: request.signal })
+      .then(({ data }) => {
+        if (!request.signal.aborted) setSuggestedActions(data?.suggested_actions ?? []);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!request.signal.aborted) setSuggestionsLoading(false);
+      });
+    return () => request.abort();
+  }, [isLoading, latestUserMessageId, pendingInterrupt, hasToolActions]);
 
   // ── Case journey graph + live case events ─────────────────────────────────
   // What the chat is currently working on, read from the newest message that
@@ -4772,6 +4767,7 @@ export function CopilotInterface({ compact = false }: { compact?: boolean } = {}
     setCasePanel(null);
     setUsedActions({});
     setAutoActions([]);
+    setSuggestedActions([]);
   };
 
   // Belt and braces: whatever path empties the conversation back to the
@@ -4787,7 +4783,6 @@ export function CopilotInterface({ compact = false }: { compact?: boolean } = {}
     saveCurrentSession();
     setActiveSessionId(null);
     clearChat();
-    setSuggestedActions([]);
     localStorage.removeItem(STORAGE_KEY + "_suggestions");
   };
 
@@ -5128,6 +5123,34 @@ export function CopilotInterface({ compact = false }: { compact?: boolean } = {}
     .slice(0, 2)
     .map((w) => w.charAt(0).toUpperCase())
     .join("");
+
+  const renderSuggestedActions = () => {
+    if (isLoading || pendingInterrupt || hasToolActions) return null;
+    if (suggestionsLoading) {
+      return <p role="status" className="pb-2 text-xs text-slate-500">{t("panel.findingSuggestedActions")}</p>;
+    }
+    if (!suggestedActions.length) return null;
+
+    return (
+      <div role="group" aria-label={t("panel.suggestedNextActions")} className="flex flex-wrap gap-2 pb-2">
+        {suggestedActions.map((action, idx) => (
+          <button
+            key={`${action}-${idx}`}
+            type="button"
+            disabled={isUploading}
+            dir="auto"
+            className="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-start text-xs font-semibold text-slate-700 hover:border-blue-300 hover:text-blue-700 disabled:opacity-50"
+            onClick={() => {
+              setSuggestedActions([]);
+              handleSubmit(undefined, action);
+            }}
+          >
+            {action}
+          </button>
+        ))}
+      </div>
+    );
+  };
 
   // The message box — a white input card sitting in a soft lavender frame. `hero`
   // is the large welcome-screen version (with the prompts strip underneath);
@@ -7051,88 +7074,7 @@ export function CopilotInterface({ compact = false }: { compact?: boolean } = {}
                 (messages.length === 1 && messages[0].role !== "assistant") ? (
                   <div className="w-full px-4 sm:px-6 z-20 pt-2 pb-4 sm:pb-5 bg-gradient-to-t from-white via-white to-white/0">
                     <div className="max-w-3xl mx-auto relative flex flex-col gap-2">
-                      {/* Suggestions are now shown in the right panel (below) */}
-                      {(() => {
-                        const actionsToShow =
-                          turnActions.length > 0
-                            ? turnActions
-                            : messages[messages.length - 1]?.role ===
-                                "assistant"
-                              ? getRecommendedActions(
-                                  messages[messages.length - 1],
-                                )
-                              : [];
-
-                        const extraActions = suggestedActions
-                          .filter(
-                            (s) => !actionsToShow.some((a) => a.label === s),
-                          )
-                          .map(
-                            (s) =>
-                              ({
-                                label: s,
-                                actionType: "submit",
-                                payload: s,
-                              }) as QuickAction,
-                          );
-
-                        const finalActions = [
-                          ...actionsToShow,
-                          ...extraActions,
-                        ];
-
-                        if (finalActions.length === 0) return null;
-
-                        return (
-                          <div className="flex flex-wrap gap-2 px-1 pb-1 hidden">
-                            {finalActions.slice(0, 5).map((action, idx) => (
-                              <button
-                                key={`${action.actionType}-${idx}`}
-                                onClick={() => handleQuickAction(action)}
-                                className="px-3.5 py-1.5 text-xs font-semibold rounded-full bg-white/90 dark:bg-zinc-800/90 backdrop-blur-md border border-slate-200/80 hover:bg-white dark:hover:bg-zinc-700 hover:border-indigo-300 hover:text-indigo-700 hover:shadow-sm text-slate-700 transition-all flex items-center gap-1.5 shadow-[0_2px_8px_rgb(0,0,0,0.04)]"
-                              >
-                                {action.actionType === "navigate" ? (
-                                  <svg
-                                    className="w-3.5 h-3.5 text-indigo-400"
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    strokeWidth="2.5"
-                                  >
-                                    <path d="M5 12h14" />
-                                    <path d="m12 5 7 7-7 7" />
-                                  </svg>
-                                ) : action.actionType === "upload" ? (
-                                  <svg
-                                    className="w-3.5 h-3.5 text-amber-500"
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    strokeWidth="2.5"
-                                  >
-                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                                    <polyline points="17 8 12 3 7 8" />
-                                    <line x1="12" x2="12" y1="3" y2="15" />
-                                  </svg>
-                                ) : (
-                                  <svg
-                                    className="w-3.5 h-3.5 text-blue-500"
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    strokeWidth="2.5"
-                                  >
-                                    <circle cx="11" cy="11" r="8" />
-                                    <path d="m21 21-4.3-4.3" />
-                                  </svg>
-                                )}
-                                {action.label}
-                              </button>
-                            ))}
-                          </div>
-                        );
-                      })()}
-
+                      {renderSuggestedActions()}
                       {renderComposer(false)}
                     </div>
                   </div>
@@ -7938,6 +7880,7 @@ export function CopilotInterface({ compact = false }: { compact?: boolean } = {}
 
             {/* ── Input Area ─────────────────────────────────────────── */}
             <div className="flex-shrink-0 px-3 pt-2.5 pb-3 bg-white border-t border-slate-100">
+              {renderSuggestedActions()}
               {selectedFile && (
                 <div className="mb-2 flex items-center gap-2">
                   <div className="inline-flex items-center gap-2 px-3 py-1.5 bg-blue-50 text-blue-700 text-xs font-semibold rounded-full border border-blue-100">
@@ -8219,36 +8162,6 @@ export function CopilotInterface({ compact = false }: { compact?: boolean } = {}
         </div>
       </div>
 
-      {/* ── Floating Suggestions Panel ─────────────────────────────────── */}
-      {suggestedActions.length > 0 && !isLoading && (
-        <div className="absolute bottom-[100px] right-full mr-6 w-[280px] z-50 animate-in slide-in-from-right-8 fade-in duration-500 pointer-events-auto">
-          <div className="bg-white/95 backdrop-blur-xl rounded-2xl shadow-[0_15px_50px_-12px_rgba(0,0,0,0.15)] border border-slate-200 p-4 flex flex-col gap-3">
-            <div className="flex items-center gap-2 px-1">
-              <span className="flex h-2.5 w-2.5 items-center justify-center rounded-full bg-blue-100">
-                <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-pulse" />
-              </span>
-              <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest">
-                {t("panel.suggestedNextActions")}
-              </span>
-            </div>
-            <div className="flex flex-col gap-2">
-              {suggestedActions.map((action, idx) => (
-                <button
-                  key={`${action}-${idx}`}
-                  onClick={() => {
-                    setSuggestedActions([]);
-                    handleSubmit(undefined, action);
-                  }}
-                  dir="auto"
-                  className="w-full text-start px-4 py-2.5 bg-slate-50 hover:bg-blue-50 text-slate-700 hover:text-blue-700 text-[13px] font-semibold rounded-xl border border-transparent hover:border-blue-100 transition-all active:scale-[0.98]"
-                >
-                  {action}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

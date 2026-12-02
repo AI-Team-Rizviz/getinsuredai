@@ -242,6 +242,8 @@ def _matches(record: dict, needle: str, fields: tuple[str, ...]) -> bool:
     n = needle.lower().strip()
     if not n:
         return False
+    if "cnic" in fields and re.fullmatch(r"(?:\d{13}|\d{5}-\d{7}-\d)", n):
+        return _same_cnic(record.get("cnic"), n)
     for f in fields:
         v = record.get(f)
         if v and n in str(v).lower():
@@ -909,13 +911,14 @@ async def _list_customers(args: dict, ctx: Ctx) -> dict:
     limit = int(args.get("limit") or 10)
     shown = rows[:limit]
     if not shown:
-        return {"success": True, "message": "No customers match that.", "customers": []}
+        return {"success": True, "message": "No customers match that.", "customers": [], "total": 0}
 
     lines = "\n".join(f"- **{_full_name(r)}** — {r.get('cnic')} · {r.get('occupation') or 'n/a'}" for r in shown)
     return {
         "success": True,
         "message": f"{len(rows)} customer(s):\n{lines}" + ("\n…" if len(rows) > limit else ""),
         "customers": shown,
+        "total": len(rows),
         "quick_actions": [{"label": "Open Leads", "actionType": "navigate", "payload": "admin/leads"}],
     }
 

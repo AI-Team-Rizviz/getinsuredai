@@ -82,6 +82,7 @@ const ur: Messages = {
     noProcess: "اس وقت کوئی عمل جاری نہیں۔",
     suggestedActions: "تجویز کردہ اقدامات",
     suggestedNextActions: "تجویز کردہ اگلے اقدامات",
+    findingSuggestedActions: "تجویز کردہ اقدامات تلاش کیے جا رہے ہیں…",
   },
   messageActions: {
     copy: "کاپی",

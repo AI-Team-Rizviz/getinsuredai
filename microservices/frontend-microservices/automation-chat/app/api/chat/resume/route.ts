@@ -19,7 +19,7 @@ export async function POST(req: NextRequest) {
   return new Response(upstream.body, {
     status: upstream.status,
     headers: {
-      "Content-Type": "text/event-stream",
+      "Content-Type": upstream.headers.get("Content-Type") ?? "text/event-stream",
       "Cache-Control": "no-cache, no-transform",
       "X-Accel-Buffering": "no",
       Connection: "keep-alive",

@@ -19,6 +19,8 @@ function rootSetting(name) {
   }
 }
 
+const API_GATEWAY_INTERNAL_URL = (process.env.API_GATEWAY_INTERNAL_URL || "http://api-gateway:8000").replace(/\/+$/, "");
+
 /**
  * The Underwriting Workbench. Code it shares with the portal (API clients, components, i18n, utilities) stays in
  * ../frontend and is compiled into this app from there: tsconfig maps "@/x" to ./x first and ../frontend/x second,
@@ -45,6 +47,14 @@ const nextConfig = {
     // localhost default in the code that reads it.
     ...Object.fromEntries(["NEXT_PUBLIC_API_URL", "NEXT_PUBLIC_OCR_URL", "NEXT_PUBLIC_PORTAL_URL",
       "NEXT_PUBLIC_UNDERWRITING_URL", "NEXT_PUBLIC_REQUESTS_URL", "NEXT_PUBLIC_AUTOMATION_URL"].map((name) => [name, rootSetting(name)])),
+  },
+  async rewrites() {
+    return [
+      {
+        source: "/api-proxy/:path*",
+        destination: `${API_GATEWAY_INTERNAL_URL}/:path*`,
+      },
+    ];
   },
   webpack(config) {
     // Packages always come from this app's node_modules, also for the portal files compiled into it. Otherwise a
